@@ -135,3 +135,4 @@ if __name__ == "__main__":
         run_stub_mode(mqtt_client)
     else:
         run_real_mode(mqtt_client)
+

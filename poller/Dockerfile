@@ -7,4 +7,4 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY poller.py .
 
-CMD ["python", "poller.py"]
+CMD ["python", "-u", "poller.py"]
