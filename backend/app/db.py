@@ -86,6 +86,7 @@ async def get_latest_positions() -> list[dict]:
             SELECT DISTINCT ON (vehicle_id)
                 vehicle_id, route_id, latitude, longitude, speed, bearing, status, time
             FROM vehicle_positions
+            WHERE time > NOW() - INTERVAL '5 minutes'
             ORDER BY vehicle_id, time DESC
             """
         )
