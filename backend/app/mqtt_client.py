@@ -44,6 +44,7 @@ def _on_message(client, userdata, msg):
 
     _buffer.append(reading)
     for cb in _on_reading_callbacks:
+        print(f"[mqtt] buffered reading for {reading['vehicle_id']}, buffer size now {len(_buffer)}")
         cb(reading)
 
 

@@ -8,21 +8,29 @@ Two modes, controlled by the STUB_MODE env var:
   TimescaleDB -> WebSocket -> frontend) and see it working end-to-end before
   wiring up a real feed.
 
-- STUB_MODE=false: fetches a real GTFS-Realtime VehiclePositions feed
-  (protobuf) from GTFS_RT_URL and republishes each vehicle as an MQTT
-  message. Fill in GTFS_RT_URL once you've picked a specific transit
-  agency's feed (e.g. NYC MTA, 511 Bay Area).
+- STUB_MODE=false: fetches MTA's real GTFS-Realtime TripUpdate feed and
+  turns each train's next/current station into a position reading, using
+  MTA's static station list to look up real lat/lon coordinates. Subway
+  trains don't broadcast GPS (they're underground) — MTA's realtime feed
+  instead reports which station a train is at or approaching, so this is
+  the correct way to get real positions for subway trains.
 """
 
 import os
+import io
+import csv
 import json
 import time
 import math
 import random
+import logging
+import zipfile
 from datetime import datetime, timezone
 
 import requests
 import paho.mqtt.client as mqtt
+
+logging.basicConfig(level=logging.DEBUG)
 
 MQTT_HOST = os.getenv("MQTT_HOST", "mosquitto")
 MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
@@ -35,9 +43,26 @@ POLL_INTERVAL_SECONDS = float(os.getenv("POLL_INTERVAL_SECONDS", "5"))
 GTFS_RT_URL = os.getenv("GTFS_RT_URL", "")
 GTFS_RT_API_KEY = os.getenv("GTFS_RT_API_KEY", "")  # some agencies require this
 
+# MTA's static data (station names + coordinates) — free, no key required.
+MTA_STATIC_GTFS_URL = os.getenv(
+    "MTA_STATIC_GTFS_URL",
+    "http://web.mta.info/developers/data/nyct/subway/google_transit.zip",
+)
+
+
+def _on_connect(client, userdata, flags, reason_code, properties=None):
+    print(f"[poller] MQTT connected (rc={reason_code}) to {MQTT_HOST}:{MQTT_PORT}")
+
+
+def _on_disconnect(client, userdata, flags, reason_code, properties=None):
+    print(f"[poller] MQTT disconnected (rc={reason_code})")
+
 
 def make_client() -> mqtt.Client:
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+    client.on_connect = _on_connect
+    client.on_disconnect = _on_disconnect
+    client.enable_logger()
     client.connect(MQTT_HOST, MQTT_PORT, keepalive=60)
     client.loop_start()
     return client
@@ -45,7 +70,9 @@ def make_client() -> mqtt.Client:
 
 def publish_reading(client: mqtt.Client, reading: dict):
     topic = TOPIC_TEMPLATE.format(vehicle_id=reading["vehicle_id"])
-    client.publish(topic, json.dumps(reading))
+    result = client.publish(topic, json.dumps(reading))
+    if result.rc != mqtt.MQTT_ERR_SUCCESS:
+        print(f"[poller] PUBLISH FAILED (rc={result.rc}) for topic {topic}")
 
 
 # --- Stub mode: fake vehicles moving in small circles ----------------------
@@ -86,6 +113,34 @@ def run_stub_mode(client: mqtt.Client):
         time.sleep(POLL_INTERVAL_SECONDS)
 
 
+# --- Station lookup: static GTFS data, downloaded once at startup ----------
+
+def load_station_coordinates() -> dict:
+    """Downloads MTA's static GTFS zip and builds a stop_id -> (lat, lon,
+    name) lookup from stops.txt. This only needs to run once — station
+    locations don't change minute to minute the way vehicle positions do."""
+    print(f"[poller] downloading static station data from {MTA_STATIC_GTFS_URL}")
+    resp = requests.get(MTA_STATIC_GTFS_URL, timeout=30)
+    resp.raise_for_status()
+
+    stations = {}
+    with zipfile.ZipFile(io.BytesIO(resp.content)) as z:
+        with z.open("stops.txt") as f:
+            reader = csv.DictReader(io.TextIOWrapper(f, encoding="utf-8-sig"))
+            for row in reader:
+                try:
+                    stations[row["stop_id"]] = {
+                        "lat": float(row["stop_lat"]),
+                        "lon": float(row["stop_lon"]),
+                        "name": row.get("stop_name", ""),
+                    }
+                except (KeyError, ValueError):
+                    continue
+
+    print(f"[poller] loaded {len(stations)} station coordinates")
+    return stations
+
+
 # --- Real mode: fetch and decode a GTFS-Realtime feed -----------------------
 
 def run_real_mode(client: mqtt.Client):
@@ -93,6 +148,8 @@ def run_real_mode(client: mqtt.Client):
 
     if not GTFS_RT_URL:
         raise RuntimeError("STUB_MODE=false but GTFS_RT_URL is not set")
+
+    stations = load_station_coordinates()
 
     print(f"[poller] polling real GTFS-RT feed: {GTFS_RT_URL}")
     headers = {"Authorization": GTFS_RT_API_KEY} if GTFS_RT_API_KEY else {}
@@ -104,24 +161,57 @@ def run_real_mode(client: mqtt.Client):
             feed = gtfs_realtime_pb2.FeedMessage()
             feed.ParseFromString(resp.content)
 
-            for entity in feed.entity:
-                if not entity.HasField("vehicle"):
-                    continue
-                v = entity.vehicle
-                reading = {
-                    "vehicle_id": v.vehicle.id or entity.id,
-                    "route_id": v.trip.route_id if v.HasField("trip") else None,
-                    "latitude": v.position.latitude,
-                    "longitude": v.position.longitude,
-                    "speed": v.position.speed if v.position.HasField("speed") else None,
-                    "bearing": v.position.bearing if v.position.HasField("bearing") else None,
-                    "status": gtfs_realtime_pb2.VehiclePosition.VehicleStopStatus.Name(
-                        v.current_status
-                    ) if v.HasField("current_status") else None,
-                }
-                publish_reading(client, reading)
+            published_count = 0
+            skipped_no_stop_match = 0
 
-            print(f"[poller] published {len(feed.entity)} entities @ "
+            for entity in feed.entity:
+                # Prefer real vehicle position data if it's ever present.
+                if entity.HasField("vehicle") and entity.vehicle.HasField("position"):
+                    v = entity.vehicle
+                    reading = {
+                        "vehicle_id": v.vehicle.id or entity.id,
+                        "route_id": v.trip.route_id if v.HasField("trip") else None,
+                        "latitude": v.position.latitude,
+                        "longitude": v.position.longitude,
+                        "speed": v.position.speed if v.position.HasField("speed") else None,
+                        "bearing": v.position.bearing if v.position.HasField("bearing") else None,
+                        "status": gtfs_realtime_pb2.VehiclePosition.VehicleStopStatus.Name(
+                            v.current_status
+                        ) if v.HasField("current_status") else None,
+                    }
+                    publish_reading(client, reading)
+                    published_count += 1
+                    continue
+
+                # Otherwise, fall back to trip updates — pick the train's
+                # next upcoming stop and use that station's coordinates.
+                if entity.HasField("trip_update"):
+                    tu = entity.trip_update
+                    if len(tu.stop_time_update) == 0:
+                        skipped_no_stop_match += 1
+                        continue
+
+                    next_stop_id = tu.stop_time_update[0].stop_id
+                    station = stations.get(next_stop_id)
+                    if station is None:
+                        skipped_no_stop_match += 1
+                        continue
+
+                    reading = {
+                        "vehicle_id": tu.trip.trip_id,
+                        "route_id": tu.trip.route_id if tu.HasField("trip") else None,
+                        "latitude": station["lat"],
+                        "longitude": station["lon"],
+                        "speed": None,
+                        "bearing": None,
+                        "status": f"APPROACHING {station['name']}",
+                    }
+                    publish_reading(client, reading)
+                    published_count += 1
+
+            print(f"[poller] feed had {len(feed.entity)} entities — "
+                  f"published {published_count}, "
+                  f"skipped {skipped_no_stop_match} (no stop match) @ "
                   f"{datetime.now(timezone.utc).isoformat()}")
         except Exception as e:
             print(f"[poller] fetch/parse error: {e}")
@@ -135,4 +225,3 @@ if __name__ == "__main__":
         run_stub_mode(mqtt_client)
     else:
         run_real_mode(mqtt_client)
-
