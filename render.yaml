@@ -6,10 +6,7 @@ services:
     image:
       url: docker.io/eclipse-mosquitto:2
     plan: free
-    disk:
-      name: mosquitto-data
-      mountPath: /mosquitto/data
-      sizeGB: 1
+   
 
   # TimescaleDB — internal only, same image as local docker-compose.yml.
   - type: pserv
@@ -18,10 +15,7 @@ services:
     image:
       url: docker.io/timescale/timescaledb:latest-pg16
     plan: free
-    disk:
-      name: timescale-data
-      mountPath: /var/lib/postgresql/data
-      sizeGB: 1
+    
     envVars:
       - key: POSTGRES_USER
         value: vt_user
