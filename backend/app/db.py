@@ -33,16 +33,27 @@ async def _create_schema(pool: asyncpg.Pool) -> None:
             );
             """
         )
-        # Turn it into a TimescaleDB hypertable if the extension is available.
-        await conn.execute("CREATE EXTENSION IF NOT EXISTS timescaledb;")
-        await conn.execute(
-            """
-            SELECT create_hypertable(
-                'vehicle_positions', 'time',
-                if_not_exists => TRUE
-            );
-            """
-        )
+
+        # Try to turn it into a TimescaleDB hypertable, if the extension is
+        # available. Managed Postgres providers (like Neon's free tier)
+        # often don't support this extension — in that case we just fall
+        # back to a plain table. Everything still works correctly; you
+        # just lose TimescaleDB's automatic time-based partitioning, which
+        # only matters at a much larger data scale than this project hits.
+        try:
+            await conn.execute("CREATE EXTENSION IF NOT EXISTS timescaledb;")
+            await conn.execute(
+                """
+                SELECT create_hypertable(
+                    'vehicle_positions', 'time',
+                    if_not_exists => TRUE
+                );
+                """
+            )
+            print("[db] TimescaleDB hypertable enabled")
+        except Exception as e:
+            print(f"[db] TimescaleDB extension not available, using plain table: {e}")
+
         await conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_vehicle_positions_vehicle_id "
             "ON vehicle_positions (vehicle_id, time DESC);"

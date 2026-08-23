@@ -23,6 +23,7 @@ import json
 import time
 import math
 import random
+import ssl
 import logging
 import zipfile
 from datetime import datetime, timezone
@@ -30,10 +31,13 @@ from datetime import datetime, timezone
 import requests
 import paho.mqtt.client as mqtt
 
-logging.basicConfig(level=logging.DEBUG)
+logging.basicConfig(level=logging.WARNING)
 
 MQTT_HOST = os.getenv("MQTT_HOST", "mosquitto")
 MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
+MQTT_USERNAME = os.getenv("MQTT_USERNAME", "")
+MQTT_PASSWORD = os.getenv("MQTT_PASSWORD", "")
+MQTT_USE_TLS = os.getenv("MQTT_USE_TLS", "false").lower() == "true"
 TOPIC_TEMPLATE = os.getenv("MQTT_TOPIC_TEMPLATE", "vehicles/{vehicle_id}/position")
 
 STUB_MODE = os.getenv("STUB_MODE", "true").lower() == "true"
@@ -63,6 +67,10 @@ def make_client() -> mqtt.Client:
     client.on_connect = _on_connect
     client.on_disconnect = _on_disconnect
     client.enable_logger()
+    if MQTT_USERNAME:
+        client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
+    if MQTT_USE_TLS:
+        client.tls_set(cert_reqs=ssl.CERT_REQUIRED)
     client.connect(MQTT_HOST, MQTT_PORT, keepalive=60)
     client.loop_start()
     return client
@@ -165,7 +173,6 @@ def run_real_mode(client: mqtt.Client):
             skipped_no_stop_match = 0
 
             for entity in feed.entity:
-                # Prefer real vehicle position data if it's ever present.
                 if entity.HasField("vehicle") and entity.vehicle.HasField("position"):
                     v = entity.vehicle
                     reading = {
@@ -183,8 +190,6 @@ def run_real_mode(client: mqtt.Client):
                     published_count += 1
                     continue
 
-                # Otherwise, fall back to trip updates — pick the train's
-                # next upcoming stop and use that station's coordinates.
                 if entity.HasField("trip_update"):
                     tu = entity.trip_update
                     if len(tu.stop_time_update) == 0:

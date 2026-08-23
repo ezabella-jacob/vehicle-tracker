@@ -1,10 +1,11 @@
 import json
 import asyncio
+import ssl
 from datetime import datetime, timezone
 
 import paho.mqtt.client as mqtt
 
-from app.config import MQTT_HOST, MQTT_PORT, MQTT_TOPIC
+from app.config import MQTT_HOST, MQTT_PORT, MQTT_TOPIC, MQTT_USERNAME, MQTT_PASSWORD, MQTT_USE_TLS
 
 # Thread-safe buffer shared between the MQTT thread (paho runs its own loop
 # in a background thread) and the asyncio batch-flush task in main.py.
@@ -44,7 +45,6 @@ def _on_message(client, userdata, msg):
 
     _buffer.append(reading)
     for cb in _on_reading_callbacks:
-        print(f"[mqtt] buffered reading for {reading['vehicle_id']}, buffer size now {len(_buffer)}")
         cb(reading)
 
 
@@ -54,6 +54,10 @@ _client.on_message = _on_message
 
 
 def start_mqtt_client():
+    if MQTT_USERNAME:
+        _client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
+    if MQTT_USE_TLS:
+        _client.tls_set(cert_reqs=ssl.CERT_REQUIRED)
     _client.connect(MQTT_HOST, MQTT_PORT, keepalive=60)
     _client.loop_start()  # runs networking in its own background thread
 
