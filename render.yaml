@@ -1,68 +1,31 @@
 services:
-  # MQTT broker — internal only, same image as local docker-compose.yml.
-  - type: pserv
-    name: vt-mosquitto
-    runtime: image
-    image:
-      url: docker.io/eclipse-mosquitto:2
-    plan: free
-   
-
-  # TimescaleDB — internal only, same image as local docker-compose.yml.
-  - type: pserv
-    name: vt-timescaledb
-    runtime: image
-    image:
-      url: docker.io/timescale/timescaledb:latest-pg16
-    plan: free
-    
-    envVars:
-      - key: POSTGRES_USER
-        value: vt_user
-      - key: POSTGRES_PASSWORD
-        generateValue: true
-      - key: POSTGRES_DB
-        value: vehicle_tracker
-
-  # FastAPI backend — the one with a public URL your frontend calls.
   - type: web
-    name: vt-backend
+    name: vt-app
     runtime: docker
-    dockerfilePath: ./backend/Dockerfile
-    dockerContext: ./backend
+    dockerfilePath: ./deploy/Dockerfile
+    dockerContext: .
     plan: free
     envVars:
       - key: MQTT_HOST
-        fromService:
-          type: pserv
-          name: vt-mosquitto
-          property: host
+        sync: false
       - key: MQTT_PORT
-        value: 1883
+        value: 8883
+      - key: MQTT_USERNAME
+        sync: false
+      - key: MQTT_PASSWORD
+        sync: false
+      - key: MQTT_USE_TLS
+        value: "true"
       - key: MQTT_TOPIC
         value: vehicles/+/position
+      - key: MQTT_TOPIC_TEMPLATE
+        value: vehicles/{vehicle_id}/position
       - key: DATABASE_URL
         sync: false
       - key: BATCH_FLUSH_INTERVAL
         value: 2.0
       - key: BATCH_MAX_SIZE
         value: 200
-
-  # Poller — no public URL needed, just keeps running and publishing.
-  - type: worker
-    name: vt-poller
-    runtime: docker
-    dockerfilePath: ./poller/Dockerfile
-    dockerContext: ./poller
-    plan: free
-    envVars:
-      - key: MQTT_HOST
-        fromService:
-          type: pserv
-          name: vt-mosquitto
-          property: host
-      - key: MQTT_PORT
-        value: 1883
       - key: STUB_MODE
         value: "false"
       - key: GTFS_RT_URL
