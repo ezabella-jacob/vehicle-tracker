@@ -9,7 +9,7 @@ services:
       - key: MQTT_HOST
         sync: false
       - key: MQTT_PORT
-        value: 8883
+        value: "8883"
       - key: MQTT_USERNAME
         sync: false
       - key: MQTT_PASSWORD
@@ -23,12 +23,24 @@ services:
       - key: DATABASE_URL
         sync: false
       - key: BATCH_FLUSH_INTERVAL
-        value: 2.0
+        value: "2.0"
       - key: BATCH_MAX_SIZE
-        value: 200
+        value: "200"
+      - key: BUFFER_MAX
+        value: "50000"
+      - key: WS_SEND_TIMEOUT
+        value: "2.0"
+      - key: RETENTION_INTERVAL_SECONDS
+        value: "3600"
+      - key: RETENTION_HOURS
+        value: "168"
+      - key: LATEST_MAX_AGE_SECONDS
+        value: "300"
+      - key: CORS_ORIGINS
+        value: "*"
       - key: STUB_MODE
         value: "false"
       - key: GTFS_RT_URL
         sync: false
       - key: POLL_INTERVAL_SECONDS
-        value: 7
+        value: "7"
