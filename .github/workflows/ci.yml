@@ -14,4 +14,4 @@ jobs:
         run: python -m pip install -r backend/requirements.txt -r backend/requirements-dev.txt -r poller/requirements.txt
       - name: Run tests
         working-directory: backend
-        run: python -m pytest -q --asyncio-default-fixture-loop-scope=function
+        run: python -m pytest -q
