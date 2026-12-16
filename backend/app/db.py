@@ -1,6 +1,10 @@
-import asyncpg
-from app.config import DATABASE_URL
+import logging
+from datetime import timedelta
 
+import asyncpg
+from app.config import DATABASE_URL, LATEST_MAX_AGE_SECONDS
+
+logger = logging.getLogger(__name__)
 _pool: asyncpg.Pool | None = None
 
 
@@ -9,6 +13,13 @@ async def init_db_pool() -> asyncpg.Pool:
     _pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=10)
     await _create_schema(_pool)
     return _pool
+
+
+async def close_db_pool() -> None:
+    global _pool
+    if _pool is not None:
+        await _pool.close()
+        _pool = None
 
 
 def get_pool() -> asyncpg.Pool:
@@ -46,13 +57,14 @@ async def _create_schema(pool: asyncpg.Pool) -> None:
                 """
                 SELECT create_hypertable(
                     'vehicle_positions', 'time',
-                    if_not_exists => TRUE
+                    if_not_exists => TRUE,
+                    migrate_data => TRUE
                 );
                 """
             )
-            print("[db] TimescaleDB hypertable enabled")
-        except Exception as e:
-            print(f"[db] TimescaleDB extension not available, using plain table: {e}")
+            logger.info("TimescaleDB hypertable enabled")
+        except Exception as exc:
+            logger.warning("Could not enable TimescaleDB hypertable, using plain table: %s", exc)
 
         await conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_vehicle_positions_vehicle_id "
@@ -89,31 +101,65 @@ async def insert_batch(rows: list[dict]) -> None:
         )
 
 
-async def get_latest_positions() -> list[dict]:
+async def delete_older_than(hours: int) -> None:
+    await get_pool().execute(
+        "DELETE FROM vehicle_positions WHERE time < NOW() - $1::interval",
+        timedelta(hours=hours),
+    )
+
+
+async def get_latest_positions(
+    route_id: str | None = None,
+    max_age_seconds: int = LATEST_MAX_AGE_SECONDS,
+) -> list[dict]:
     pool = get_pool()
     async with pool.acquire() as conn:
         records = await conn.fetch(
             """
-            SELECT DISTINCT ON (vehicle_id)
-                vehicle_id, route_id, latitude, longitude, speed, bearing, status, time
-            FROM vehicle_positions
-            WHERE time > NOW() - INTERVAL '5 minutes'
-            ORDER BY vehicle_id, time DESC
-            """
+            SELECT *
+            FROM (
+                SELECT DISTINCT ON (vehicle_id)
+                    vehicle_id, route_id, latitude, longitude, speed, bearing, status, time
+                FROM vehicle_positions
+                WHERE time > NOW() - $1::interval
+                ORDER BY vehicle_id, time DESC
+            ) AS latest
+            WHERE $2::text IS NULL OR route_id = $2
+            ORDER BY vehicle_id
+            """,
+            timedelta(seconds=max_age_seconds), route_id,
         )
         return [dict(r) for r in records]
 
 
-async def get_history(vehicle_id: str, start, end) -> list[dict]:
+async def get_history(vehicle_id: str, start, end, limit: int = 5000) -> list[dict]:
     pool = get_pool()
     async with pool.acquire() as conn:
         records = await conn.fetch(
             """
-            SELECT time, vehicle_id, route_id, latitude, longitude, speed, bearing, status
-            FROM vehicle_positions
-            WHERE vehicle_id = $1 AND time BETWEEN $2 AND $3
+            SELECT *
+            FROM (
+                SELECT time, vehicle_id, route_id, latitude, longitude, speed, bearing, status
+                FROM vehicle_positions
+                WHERE vehicle_id = $1 AND time BETWEEN $2 AND $3
+                ORDER BY time DESC
+                LIMIT $4
+            ) AS newest
             ORDER BY time ASC
             """,
-            vehicle_id, start, end,
+            vehicle_id, start, end, limit,
         )
         return [dict(r) for r in records]
+
+
+async def get_routes() -> list[str]:
+    records = await get_pool().fetch(
+        """
+        SELECT DISTINCT route_id
+        FROM vehicle_positions
+        WHERE time > NOW() - $1::interval AND route_id IS NOT NULL
+        ORDER BY route_id
+        """,
+        timedelta(seconds=LATEST_MAX_AGE_SECONDS),
+    )
+    return [record["route_id"] for record in records]

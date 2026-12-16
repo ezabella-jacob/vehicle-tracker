@@ -26,12 +26,13 @@ import random
 import ssl
 import logging
 import zipfile
-from datetime import datetime, timezone
 
 import requests
 import paho.mqtt.client as mqtt
 
-logging.basicConfig(level=logging.WARNING)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+logger = logging.getLogger(__name__)
+connected = False
 
 MQTT_HOST = os.getenv("MQTT_HOST", "mosquitto")
 MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
@@ -55,11 +56,18 @@ MTA_STATIC_GTFS_URL = os.getenv(
 
 
 def _on_connect(client, userdata, flags, reason_code, properties=None):
-    print(f"[poller] MQTT connected (rc={reason_code}) to {MQTT_HOST}:{MQTT_PORT}")
+    global connected
+    connected = reason_code == 0
+    if connected:
+        logger.info("MQTT connected to %s:%s", MQTT_HOST, MQTT_PORT)
+    else:
+        logger.warning("MQTT connection refused: %s", reason_code)
 
 
 def _on_disconnect(client, userdata, flags, reason_code, properties=None):
-    print(f"[poller] MQTT disconnected (rc={reason_code})")
+    global connected
+    connected = False
+    logger.info("MQTT disconnected: %s", reason_code)
 
 
 def make_client() -> mqtt.Client:
@@ -71,7 +79,8 @@ def make_client() -> mqtt.Client:
         client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
     if MQTT_USE_TLS:
         client.tls_set(cert_reqs=ssl.CERT_REQUIRED)
-    client.connect(MQTT_HOST, MQTT_PORT, keepalive=60)
+    client.reconnect_delay_set(min_delay=1, max_delay=30)
+    client.connect_async(MQTT_HOST, MQTT_PORT, keepalive=60)
     client.loop_start()
     return client
 
@@ -80,7 +89,7 @@ def publish_reading(client: mqtt.Client, reading: dict):
     topic = TOPIC_TEMPLATE.format(vehicle_id=reading["vehicle_id"])
     result = client.publish(topic, json.dumps(reading))
     if result.rc != mqtt.MQTT_ERR_SUCCESS:
-        print(f"[poller] PUBLISH FAILED (rc={result.rc}) for topic {topic}")
+        logger.warning("Publish failed (rc=%s) for topic %s", result.rc, topic)
 
 
 # --- Stub mode: fake vehicles moving in small circles ----------------------
@@ -101,7 +110,7 @@ def _generate_stub_fleet(n=6):
 
 
 def run_stub_mode(client: mqtt.Client):
-    print("[poller] running in STUB_MODE — publishing simulated vehicles")
+    logger.info("Running in STUB_MODE, publishing simulated vehicles")
     fleet = _generate_stub_fleet()
     while True:
         for v in fleet:
@@ -127,7 +136,7 @@ def load_station_coordinates() -> dict:
     """Downloads MTA's static GTFS zip and builds a stop_id -> (lat, lon,
     name) lookup from stops.txt. This only needs to run once — station
     locations don't change minute to minute the way vehicle positions do."""
-    print(f"[poller] downloading static station data from {MTA_STATIC_GTFS_URL}")
+    logger.info("Downloading static station data from %s", MTA_STATIC_GTFS_URL)
     resp = requests.get(MTA_STATIC_GTFS_URL, timeout=30)
     resp.raise_for_status()
 
@@ -145,7 +154,7 @@ def load_station_coordinates() -> dict:
                 except (KeyError, ValueError):
                     continue
 
-    print(f"[poller] loaded {len(stations)} station coordinates")
+    logger.info("Loaded %d station coordinates", len(stations))
     return stations
 
 
@@ -159,7 +168,7 @@ def run_real_mode(client: mqtt.Client):
 
     stations = load_station_coordinates()
 
-    print(f"[poller] polling real GTFS-RT feed: {GTFS_RT_URL}")
+    logger.info("Polling real GTFS-RT feed: %s", GTFS_RT_URL)
     headers = {"Authorization": GTFS_RT_API_KEY} if GTFS_RT_API_KEY else {}
 
     while True:
@@ -214,12 +223,12 @@ def run_real_mode(client: mqtt.Client):
                     publish_reading(client, reading)
                     published_count += 1
 
-            print(f"[poller] feed had {len(feed.entity)} entities — "
-                  f"published {published_count}, "
-                  f"skipped {skipped_no_stop_match} (no stop match) @ "
-                  f"{datetime.now(timezone.utc).isoformat()}")
-        except Exception as e:
-            print(f"[poller] fetch/parse error: {e}")
+            logger.info(
+                "Feed had %d entities, published %d, skipped %d (no stop match)",
+                len(feed.entity), published_count, skipped_no_stop_match,
+            )
+        except Exception as exc:
+            logger.warning("Feed fetch or parse failed: %s", exc)
 
         time.sleep(POLL_INTERVAL_SECONDS)
 
