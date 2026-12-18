@@ -40,7 +40,9 @@ services:
         value: "*"
       - key: STUB_MODE
         value: "false"
-      - key: GTFS_RT_URL
-        sync: false
+      - key: STUB_VEHICLE_COUNT
+        value: "6"
       - key: POLL_INTERVAL_SECONDS
-        value: "7"
+        value: "5"
+      - key: FEED_REFRESH_SECONDS
+        value: "15"

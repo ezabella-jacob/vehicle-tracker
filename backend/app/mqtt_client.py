@@ -7,6 +7,7 @@ from threading import Lock
 
 import paho.mqtt.client as mqtt
 
+from app import metrics
 from app.config import BUFFER_MAX, MQTT_HOST, MQTT_PORT, MQTT_TOPIC, MQTT_USERNAME, MQTT_PASSWORD, MQTT_USE_TLS
 
 logger = logging.getLogger(__name__)
@@ -66,9 +67,11 @@ def parse_reading(raw: bytes) -> dict:
 
 
 def _on_message(client, userdata, msg):
+    metrics.increment(readings_received_total=1)
     try:
         reading = parse_reading(msg.payload)
     except ValueError as exc:
+        metrics.increment(readings_dropped_total=1)
         logger.warning("Dropped malformed message on %s: %s", msg.topic, exc)
         return
 
@@ -77,6 +80,7 @@ def _on_message(client, userdata, msg):
         dropped = len(_buffer) == _buffer.maxlen
         _buffer.append(reading)
     if dropped:
+        metrics.increment(readings_dropped_total=1)
         logger.warning("MQTT buffer full; dropped 1 reading")
     for cb in _on_reading_callbacks:
         try:
@@ -121,4 +125,5 @@ def requeue(rows: list[dict]) -> None:
         dropped = len(_buffer) + len(rows) - _buffer.maxlen
         _buffer.extendleft(reversed(rows))
     if dropped > 0:
+        metrics.increment(readings_dropped_total=dropped)
         logger.warning("MQTT buffer full while requeueing; dropped %d readings", dropped)
